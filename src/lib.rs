@@ -3,342 +3,144 @@ extern crate duckdb_loadable_macros;
 extern crate libduckdb_sys;
 
 use duckdb::{
-    core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId},
-    ffi,
+    core::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId, Inserter},
     types::DuckString,
     vscalar::{ScalarFunctionSignature, VScalar},
-    vtab::{arrow::WritableVector, BindInfo, InitInfo, TableFunctionInfo, VTab},
-    Connection, Result,
+    vtab::arrow::WritableVector,
+    Connection, Result, ffi,
 };
 use libduckdb_sys::duckdb_string_t;
 use duckdb_loadable_macros::duckdb_entrypoint_c_api;
-use std::{
-    error::Error,
-    net::{IpAddr, Ipv4Addr},
-    str::FromStr,
-    sync::Arc,
-};
-use hickory_proto::rr::RecordType;
-use hickory_resolver::config::*;
-use hickory_resolver::name_server::TokioConnectionProvider;
-use hickory_resolver::Resolver;
-use once_cell::sync::Lazy;
-use arc_swap::ArcSwap;
+use std::error::Error;
+use encoding_rs::{WINDOWS_1252, UTF_8};
 
-/// Global DNS resolver state shared across all function invocations
+/// Attempts to detect the encoding of a byte sequence by trying common encodings
 ///
-/// This allows all DNS functions to share the same resolver instance,
-/// enabling DNS query caching and dynamic configuration updates.
-static GLOBAL_DNS_STATE: Lazy<DnsResolverState> = Lazy::new(|| {
-    DnsResolverState::default()
-});
-
-/// Shared state for DNS resolver functions
+/// # Arguments
+/// * `bytes` - The byte sequence to detect encoding for
 ///
-/// Contains a long-lived Tokio runtime and DNS resolver that are reused
-/// across multiple function invocations to enable caching of DNS queries.
-/// The resolver is wrapped in an ArcSwap for lock-free reads with atomic updates.
-/// The concurrency semaphore limits the number of concurrent DNS requests.
-struct DnsResolverState {
-    runtime: tokio::runtime::Runtime,
-    resolver: ArcSwap<Resolver<TokioConnectionProvider>>,
-    concurrency_semaphore: ArcSwap<Arc<tokio::sync::Semaphore>>,
-}
-
-impl Default for DnsResolverState {
-    /// Creates a new DnsResolverState with a Tokio runtime and DNS resolver
-    fn default() -> Self {
-        let runtime = tokio::runtime::Runtime::new()
-            .expect("Failed to create Tokio runtime");
-        let resolver = ArcSwap::from_pointee(
-            Resolver::builder_with_config(
-                ResolverConfig::default(),
-                TokioConnectionProvider::default(),
-            )
-            .build()
-        );
-        let concurrency_semaphore = ArcSwap::from_pointee(
-            Arc::new(tokio::sync::Semaphore::new(50))
-        );
-        DnsResolverState { runtime, resolver, concurrency_semaphore }
-    }
-}
-
-impl DnsResolverState {
-    /// Creates a new DnsResolverState with a Tokio runtime and DNS resolver
-    fn new() -> std::result::Result<Self, Box<dyn Error>> {
-        Ok(Self::default())
+/// # Returns
+/// * `&'static Encoding` - The detected encoding (UTF-8 if detection fails)
+///
+/// This function uses a heuristic approach to detect encoding by trying to decode
+/// the byte sequence with various common encodings and checking for validity.
+fn detect_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    // First check if it's already valid UTF-8
+    if std::str::from_utf8(bytes).is_ok() {
+        return UTF_8;
     }
 
-    /// Updates the resolver configuration
-    ///
-    /// Creates a new resolver with the specified configuration and atomically
-    /// replaces the existing resolver. This clears the DNS cache.
-    /// This operation is lock-free and extremely fast.
-    fn update_config(&self, config: ResolverConfig) -> std::result::Result<(), Box<dyn Error>> {
-        let new_resolver = Resolver::builder_with_config(
-            config,
-            TokioConnectionProvider::default(),
-        )
-        .build();
+    // List of common encodings to try, ordered by likelihood
+    let encodings_to_try = [
+        WINDOWS_1252,     // Very common for Western text, also covers Latin-1 range
+        encoding_rs::WINDOWS_1251, // Cyrillic
+        encoding_rs::WINDOWS_1250, // Central European
+        encoding_rs::SHIFT_JIS,    // Japanese
+        encoding_rs::GB18030,      // Chinese
+        encoding_rs::EUC_KR,       // Korean
+        encoding_rs::ISO_8859_15,  // Latin-9 (with Euro sign)
+        encoding_rs::ISO_8859_2,   // Latin-2
+    ];
 
-        // Atomic swap - lock-free operation
-        self.resolver.store(Arc::new(new_resolver));
-        Ok(())
-    }
+    for &encoding in &encodings_to_try {
+        let (_, _, had_errors) = encoding.decode(bytes);
 
-    /// Updates the concurrency limit for DNS lookups
-    ///
-    /// Creates a new semaphore with the specified limit and atomically
-    /// replaces the existing semaphore. This operation is lock-free and extremely fast.
-    fn set_dns_concurrency_limit(&self, limit: usize) -> std::result::Result<(), Box<dyn Error>> {
-        if limit == 0 {
-            return Err("Concurrency limit must be greater than 0".into());
+        // If decoding succeeded without errors and produces valid-looking text
+        if !had_errors {
+            // Additional heuristics could be added here:
+            // - Check for common character patterns
+            // - Validate against expected content
+
+            // For now, if it decodes without errors, we'll use this encoding
+            return encoding;
         }
-        let new_semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
-        // Atomic swap - lock-free operation
-        self.concurrency_semaphore.store(Arc::new(new_semaphore));
-        Ok(())
     }
+
+    // If all else fails, fall back to WINDOWS_1252 (most permissive)
+    WINDOWS_1252
 }
 
-/// Validates and parses an IPv4 address string
+/// Converts a potentially encoded string to UTF-8
 ///
 /// # Arguments
-/// * `ip_str` - A string slice containing an IPv4 address
+/// * `input` - String that may contain encoded bytes (like '\x5B\x7B...')
 ///
 /// # Returns
-/// * `Ok(Ipv4Addr)` - Successfully parsed IPv4 address
-/// * `Err` - Invalid IPv4 address format
-fn validate_ipv4(ip_str: &str) -> std::result::Result<Ipv4Addr, Box<dyn Error>> {
-    match Ipv4Addr::from_str(ip_str.trim()) {
-        Ok(addr) => Ok(addr),
-        Err(_) => Err(format!("Invalid IPv4 address format: {}", ip_str).into()),
-    }
-}
-
-/// Performs an asynchronous reverse DNS lookup for an IPv4 address
+/// * `Result<String, Box<dyn Error>>` - UTF-8 string or error
 ///
-/// # Arguments
-/// * `resolver` - Reference to the ArcSwap-wrapped Hickory DNS resolver
-/// * `ip_str` - String containing the IPv4 address to resolve
-///
-/// # Returns
-/// * `Ok(String)` - The resolved hostname
-/// * `Err` - Lookup failed or invalid IP address
-async fn reverse_dns_lookup_async(
-    resolver: &ArcSwap<Resolver<TokioConnectionProvider>>,
-    ip_str: &str,
-) -> std::result::Result<String, Box<dyn Error>> {
-    let ipv4 = validate_ipv4(ip_str)?;
-    let ip_addr = IpAddr::V4(ipv4);
+/// This function handles hex-encoded strings (starting with \x) and attempts
+/// to detect and convert the encoding to UTF-8.
+fn convert_to_utf8_string(input: &str) -> std::result::Result<String, Box<dyn Error>> {
+    let input = input.trim();
 
-    // Lock-free load of the current resolver
-    let resolver_guard = resolver.load();
+    // Check if this looks like a hex-encoded string
+    if input.contains("\\x") {
+        // Parse hex escape sequences
+        let mut bytes = Vec::new();
+        let mut chars = input.chars().peekable();
 
-    match resolver_guard.reverse_lookup(ip_addr).await {
-        Ok(lookup) => {
-            // Get the first hostname from the lookup result
-            if let Some(name) = lookup.iter().next() {
-                Ok(name.to_string().trim_end_matches('.').to_string())
-            } else {
-                Err("No hostname found for IP address".into())
-            }
-        }
-        Err(e) => Err(format!("Reverse DNS lookup failed: {}", e).into()),
-    }
-}
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && chars.peek() == Some(&'x') {
+                chars.next(); // consume 'x'
 
-/// Performs an asynchronous forward DNS lookup, returning the first IPv4 address
-///
-/// # Arguments
-/// * `resolver` - Reference to the ArcSwap-wrapped Hickory DNS resolver
-/// * `hostname` - String containing the hostname to resolve
-///
-/// # Returns
-/// * `Ok(String)` - The first IPv4 address found
-/// * `Err` - No IPv4 addresses found or lookup failed
-async fn dns_lookup_async(
-    resolver: &ArcSwap<Resolver<TokioConnectionProvider>>,
-    hostname: &str,
-) -> std::result::Result<String, Box<dyn Error>> {
-    let hostname = hostname.trim();
-
-    // Lock-free load of the current resolver
-    let resolver_guard = resolver.load();
-
-    match resolver_guard.lookup_ip(hostname).await {
-        Ok(lookup) => {
-            // Find the first IPv4 address
-            for ip in lookup.iter() {
-                if let IpAddr::V4(ipv4) = ip {
-                    return Ok(ipv4.to_string());
-                }
-            }
-            Err("No IPv4 addresses found for hostname".into())
-        }
-        Err(e) => Err(format!("DNS lookup failed: {}", e).into()),
-    }
-}
-
-/// Performs an asynchronous forward DNS lookup, returning all IPv4 addresses
-///
-/// # Arguments
-/// * `resolver` - Reference to the RwLock-wrapped Hickory DNS resolver
-/// * `hostname` - String containing the hostname to resolve
-///
-/// # Returns
-/// * `Ok(Vec<String>)` - All IPv4 addresses found
-/// * `Err` - No IPv4 addresses found or lookup failed
-async fn dns_lookup_all_async(
-    resolver: &ArcSwap<Resolver<TokioConnectionProvider>>,
-    hostname: &str,
-) -> std::result::Result<Vec<String>, Box<dyn Error>> {
-    let hostname = hostname.trim();
-
-    // Lock-free load of the current resolver
-    let resolver_guard = resolver.load();
-
-    match resolver_guard.lookup_ip(hostname).await {
-        Ok(lookup) => {
-            let ips: Vec<String> = lookup
-                .iter()
-                .filter_map(|ip| {
-                    // Only return IPv4 addresses
-                    if let IpAddr::V4(ipv4) = ip {
-                        Some(ipv4.to_string())
-                    } else {
-                        None
+                // Read the next two hex digits
+                let hex_str: String = chars.by_ref().take(2).collect();
+                if hex_str.len() == 2 {
+                    match u8::from_str_radix(&hex_str, 16) {
+                        Ok(byte) => bytes.push(byte),
+                        Err(_) => return Err(format!("Invalid hex sequence: \\x{}", hex_str).into()),
                     }
-                })
-                .collect();
-
-            if ips.is_empty() {
-                Err("No IPv4 addresses found for hostname".into())
+                } else {
+                    return Err("Incomplete hex escape sequence".into());
+                }
             } else {
-                Ok(ips)
+                // Regular character - convert to UTF-8 bytes
+                let mut buf = [0; 4];
+                let char_bytes = ch.encode_utf8(&mut buf).as_bytes();
+                bytes.extend_from_slice(char_bytes);
             }
         }
-        Err(e) => Err(format!("DNS lookup failed: {}", e).into()),
-    }
-}
 
-/// Parses a DNS record type string into a RecordType enum
-///
-/// # Arguments
-/// * `record_type_str` - String containing the record type (case-insensitive)
-///
-/// # Supported Types
-/// A, AAAA, CNAME, MX, NS, PTR, SOA, SRV, TXT, CAA
-///
-/// # Returns
-/// * `Ok(RecordType)` - Successfully parsed record type
-/// * `Err` - Unsupported or invalid record type
-fn parse_record_type(record_type_str: &str) -> std::result::Result<RecordType, Box<dyn Error>> {
-    let record_type_upper = record_type_str.trim().to_uppercase();
+        // Now detect encoding and convert to UTF-8
+        let detected_encoding = detect_encoding(&bytes);
+        let (utf8_string, _, had_errors) = detected_encoding.decode(&bytes);
 
-    match record_type_upper.as_str() {
-        "A" => Ok(RecordType::A),
-        "AAAA" => Ok(RecordType::AAAA),
-        "CNAME" => Ok(RecordType::CNAME),
-        "MX" => Ok(RecordType::MX),
-        "NS" => Ok(RecordType::NS),
-        "PTR" => Ok(RecordType::PTR),
-        "SOA" => Ok(RecordType::SOA),
-        "SRV" => Ok(RecordType::SRV),
-        "TXT" => Ok(RecordType::TXT),
-        "CAA" => Ok(RecordType::CAA),
-        _ => Err(format!("Unsupported record type: {}", record_type_str).into()),
-    }
-}
-
-/// Performs an asynchronous DNS lookup for a specific record type, returning the first record
-///
-/// # Arguments
-/// * `resolver` - Reference to the RwLock-wrapped Hickory DNS resolver
-/// * `hostname` - String containing the hostname to query
-/// * `record_type` - The DNS record type to query for
-///
-/// # Returns
-/// * `Ok(String)` - The first record of the specified type
-/// * `Err` - No records found or lookup failed
-async fn dns_lookup_with_type_async(
-    resolver: &ArcSwap<Resolver<TokioConnectionProvider>>,
-    hostname: &str,
-    record_type: RecordType,
-) -> std::result::Result<String, Box<dyn Error>> {
-    let hostname = hostname.trim();
-
-    // Lock-free load of the current resolver
-    let resolver_guard = resolver.load();
-
-    match resolver_guard.lookup(hostname, record_type).await {
-        Ok(lookup) => {
-            if let Some(record) = lookup.record_iter().next() {
-                Ok(record.data().to_string())
-            } else {
-                Err(format!("No {} records found for hostname", record_type).into())
-            }
+        if had_errors {
+            return Err(format!("Failed to decode bytes using detected encoding: {}", detected_encoding.name()).into());
         }
-        Err(e) => Err(format!("DNS lookup failed: {}", e).into()),
+
+        Ok(utf8_string.into_owned())
+    } else {
+        // Input doesn't contain hex escapes, just return as-is
+        Ok(input.to_string())
     }
 }
 
-/// Performs an asynchronous DNS lookup for a specific record type, returning all records
+/// Encoding conversion scalar function
+///
+/// Converts text with potentially mixed or unknown encoding to UTF-8.
+/// Handles hex-encoded byte sequences (like '\x5B\x7B...') and attempts
+/// automatic encoding detection.
 ///
 /// # Arguments
-/// * `resolver` - Reference to the RwLock-wrapped Hickory DNS resolver
-/// * `hostname` - String containing the hostname to query
-/// * `record_type` - The DNS record type to query for
+/// * `input_text` - A VARCHAR containing text that may be encoded
 ///
 /// # Returns
-/// * `Ok(Vec<String>)` - All records of the specified type
-/// * `Err` - No records found or lookup failed
-async fn dns_lookup_all_with_type_async(
-    resolver: &ArcSwap<Resolver<TokioConnectionProvider>>,
-    hostname: &str,
-    record_type: RecordType,
-) -> std::result::Result<Vec<String>, Box<dyn Error>> {
-    let hostname = hostname.trim();
-
-    // Lock-free load of the current resolver
-    let resolver_guard = resolver.load();
-
-    match resolver_guard.lookup(hostname, record_type).await {
-        Ok(lookup) => {
-            let records: Vec<String> = lookup
-                .record_iter()
-                .map(|record| record.data().to_string())
-                .collect();
-
-            if records.is_empty() {
-                Err(format!("No {} records found for hostname", record_type).into())
-            } else {
-                Ok(records)
-            }
-        }
-        Err(e) => Err(format!("DNS lookup failed: {}", e).into()),
-    }
-}
-
-/// Reverse DNS lookup scalar function
+/// * VARCHAR - The text converted to UTF-8, or NULL on error
 ///
-/// Performs reverse DNS lookups by converting IPv4 addresses to hostnames.
-///
-/// # Arguments
-/// * `ip_address` - A VARCHAR containing an IPv4 address (e.g., "8.8.8.8")
-///
-/// # Returns
-/// * VARCHAR - The resolved hostname (e.g., "dns.google"), or NULL on error
-///
-/// # Example
+/// # Examples
 /// ```sql
-/// SELECT reverse_dns_lookup('8.8.8.8') as hostname;
-/// -- Returns: dns.google
+/// -- Convert hex-encoded text to UTF-8
+/// SELECT convert_to_utf8('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D') as utf8_text;
+/// -- Returns: [{"Langue":["Français","English"]}]
+///
+/// -- Handle regular text (pass-through)
+/// SELECT convert_to_utf8('Hello World') as utf8_text;
+/// -- Returns: Hello World
 /// ```
-struct ReverseDnsLookup;
+struct ConvertToUtf8;
 
-impl VScalar for ReverseDnsLookup {
+impl VScalar for ConvertToUtf8 {
     type State = ();
 
     unsafe fn invoke(
@@ -352,324 +154,22 @@ impl VScalar for ReverseDnsLookup {
 
         // Get input strings
         let values = input_vector.as_slice_with_len::<duckdb_string_t>(size);
-        let strings: Vec<String> = values
-            .iter()
-            .map(|ptr| DuckString::new(&mut { *ptr }).as_str().to_string())
-            .collect();
 
-        // Use the global resolver state - load once for all lookups
-        let resolver = &GLOBAL_DNS_STATE.resolver;
-        let semaphore = GLOBAL_DNS_STATE.concurrency_semaphore.load();
-
-        // Process all lookups concurrently with semaphore-controlled execution
-        let futures: Vec<_> = strings
-            .iter()
-            .enumerate()
-            .map(|(i, ip_address)| {
-                let is_null = input_vector.row_is_null(i as u64);
-                let ip_address = ip_address.clone();
-                let sem = semaphore.clone();
-                async move {
-                    if is_null {
-                        (i, None)
-                    } else {
-                        let _permit = sem.acquire().await.unwrap();
-                        let result = reverse_dns_lookup_async(resolver, &ip_address).await;
-                        (i, result.ok())
-                    }
-                }
-            })
-            .collect();
-
-        let results = GLOBAL_DNS_STATE.runtime.block_on(async { futures::future::join_all(futures).await });
-
-        // Write results to output
-        for (i, result) in results.into_iter().take(size) {
-            match result {
-                Some(hostname) => output_vector.insert(i, hostname.as_str()),
-                None => output_vector.set_null(i),
+        for i in 0..size {
+            if input_vector.row_is_null(i as u64) {
+                output_vector.set_null(i);
+                continue;
             }
-        }
 
-        Ok(())
-    }
+            let mut duck_string = values[i];
+            let input_text = DuckString::new(&mut duck_string).as_str();
 
-    fn signatures() -> Vec<ScalarFunctionSignature> {
-        vec![ScalarFunctionSignature::exact(
-            vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)],
-            LogicalTypeHandle::from(LogicalTypeId::Varchar),
-        )]
-    }
-}
-
-/// Forward DNS lookup scalar function
-///
-/// Performs DNS lookups to resolve hostnames to IP addresses or other DNS record types.
-///
-/// # Arguments
-/// * `hostname` - A VARCHAR containing the hostname to resolve (e.g., "google.com")
-/// * `record_type` - Optional VARCHAR specifying the DNS record type (e.g., "A", "MX", "TXT", "CNAME")
-///
-/// # Returns
-/// * VARCHAR - The first resolved record:
-///   - Without record_type: First IPv4 address
-///   - With record_type: First record of specified type
-///   - Returns NULL on error
-///
-/// # Supported Record Types
-/// A, AAAA, CNAME, MX, NS, PTR, SOA, SRV, TXT, CAA
-///
-/// # Examples
-/// ```sql
-/// -- Get first IPv4 address
-/// SELECT dns_lookup('google.com') as ip;
-/// -- Returns: 142.251.209.142
-///
-/// -- Get TXT record
-/// SELECT dns_lookup('_dmarc.google.com', 'TXT') as txt;
-/// -- Returns: v=DMARC1; p=reject; ...
-///
-/// -- Get MX record
-/// SELECT dns_lookup('google.com', 'MX') as mx;
-/// -- Returns: 10 smtp.google.com.
-/// ```
-struct DnsLookup;
-
-impl VScalar for DnsLookup {
-    type State = ();
-
-    unsafe fn invoke(
-        _state: &Self::State,
-        input: &mut DataChunkHandle,
-        output: &mut dyn WritableVector,
-    ) -> std::result::Result<(), Box<dyn Error>> {
-        let size = input.len();
-        let hostname_vector = input.flat_vector(0);
-        let mut output_vector = output.flat_vector();
-
-        // Get hostname strings
-        let hostname_values = hostname_vector.as_slice_with_len::<duckdb_string_t>(size);
-        let hostnames: Vec<String> = hostname_values
-            .iter()
-            .map(|ptr| DuckString::new(&mut { *ptr }).as_str().to_string())
-            .collect();
-
-        // Check if we have a second parameter (record_type)
-        let record_types: Option<Vec<Option<String>>> = if input.num_columns() > 1 {
-            let record_type_vector = input.flat_vector(1);
-            let record_type_values = record_type_vector.as_slice_with_len::<duckdb_string_t>(size);
-            Some(
-                (0..size)
-                    .map(|i| {
-                        if record_type_vector.row_is_null(i as u64) {
-                            None
-                        } else {
-                            Some(
-                                DuckString::new(&mut { record_type_values[i] })
-                                    .as_str()
-                                    .to_string(),
-                            )
-                        }
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-
-        // Use the global resolver state - load once for all lookups
-        let resolver = &GLOBAL_DNS_STATE.resolver;
-        let semaphore = GLOBAL_DNS_STATE.concurrency_semaphore.load();
-
-        // Process all lookups concurrently with semaphore-controlled execution
-        let futures: Vec<_> = hostnames
-            .iter()
-            .enumerate()
-            .map(|(i, hostname)| {
-                let is_null = hostname_vector.row_is_null(i as u64);
-                let hostname = hostname.clone();
-                let record_type_opt = record_types.as_ref().and_then(|rt| rt[i].clone());
-                let sem = semaphore.clone();
-                async move {
-                    if is_null {
-                        (i, None)
-                    } else {
-                        let _permit = sem.acquire().await.unwrap();
-                        let result = if let Some(record_type_str) = record_type_opt {
-                            match parse_record_type(&record_type_str) {
-                                Ok(record_type) => {
-                                    dns_lookup_with_type_async(resolver, &hostname, record_type).await
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            dns_lookup_async(resolver, &hostname).await
-                        };
-                        (i, result.ok())
-                    }
+            match convert_to_utf8_string(&input_text) {
+                Ok(utf8_result) => {
+                    output_vector.insert(i, &utf8_result);
                 }
-            })
-            .collect();
-
-        let results = GLOBAL_DNS_STATE.runtime.block_on(async { futures::future::join_all(futures).await });
-
-        // Write results to output
-        for (i, result) in results.into_iter().take(size) {
-            match result {
-                Some(data) => output_vector.insert(i, data.as_str()),
-                None => output_vector.set_null(i),
-            }
-        }
-
-        Ok(())
-    }
-
-    fn signatures() -> Vec<ScalarFunctionSignature> {
-        vec![
-            ScalarFunctionSignature::exact(
-                vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)],
-                LogicalTypeHandle::from(LogicalTypeId::Varchar),
-            ),
-            ScalarFunctionSignature::exact(
-                vec![
-                    LogicalTypeHandle::from(LogicalTypeId::Varchar),
-                    LogicalTypeHandle::from(LogicalTypeId::Varchar),
-                ],
-                LogicalTypeHandle::from(LogicalTypeId::Varchar),
-            ),
-        ]
-    }
-}
-
-/// Forward DNS lookup scalar function (returns all records)
-///
-/// Performs DNS lookups to resolve hostnames to all matching IP addresses or DNS records.
-///
-/// # Arguments
-/// * `hostname` - A VARCHAR containing the hostname to resolve (e.g., "google.com")
-/// * `record_type` - Optional VARCHAR specifying the DNS record type (e.g., "A", "MX", "TXT", "NS")
-///
-/// # Returns
-/// * VARCHAR[] - An array of all resolved records:
-///   - Without record_type: All IPv4 addresses
-///   - With record_type: All records of specified type
-///   - Returns NULL on error
-///
-/// # Supported Record Types
-/// A, AAAA, CNAME, MX, NS, PTR, SOA, SRV, TXT, CAA
-///
-/// # Examples
-/// ```sql
-/// -- Get all IPv4 addresses
-/// SELECT dns_lookup_all('google.com') as ips;
-/// -- Returns: [142.251.209.142, ...]
-///
-/// -- Get all MX records
-/// SELECT dns_lookup_all('google.com', 'MX') as mx_records;
-/// -- Returns: [10 smtp.google.com., ...]
-///
-/// -- Get all TXT records
-/// SELECT dns_lookup_all('google.com', 'TXT') as txt_records;
-/// -- Returns: [v=spf1 include:_spf.google.com ~all, ...]
-/// ```
-struct DnsLookupAll;
-
-impl VScalar for DnsLookupAll {
-    type State = ();
-
-    unsafe fn invoke(
-        _state: &Self::State,
-        input: &mut DataChunkHandle,
-        output: &mut dyn WritableVector,
-    ) -> std::result::Result<(), Box<dyn Error>> {
-        let size = input.len();
-        let hostname_vector = input.flat_vector(0);
-        let mut output_vector = output.list_vector();
-
-        // Get hostname strings
-        let hostname_values = hostname_vector.as_slice_with_len::<duckdb_string_t>(size);
-        let hostnames: Vec<String> = hostname_values
-            .iter()
-            .map(|ptr| DuckString::new(&mut { *ptr }).as_str().to_string())
-            .collect();
-
-        // Check if we have a second parameter (record_type)
-        let record_types: Option<Vec<Option<String>>> = if input.num_columns() > 1 {
-            let record_type_vector = input.flat_vector(1);
-            let record_type_values = record_type_vector.as_slice_with_len::<duckdb_string_t>(size);
-            Some(
-                (0..size)
-                    .map(|i| {
-                        if record_type_vector.row_is_null(i as u64) {
-                            None
-                        } else {
-                            Some(
-                                DuckString::new(&mut { record_type_values[i] })
-                                    .as_str()
-                                    .to_string(),
-                            )
-                        }
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-
-        // Use the global resolver state - load once for all lookups
-        let resolver = &GLOBAL_DNS_STATE.resolver;
-        let semaphore = GLOBAL_DNS_STATE.concurrency_semaphore.load();
-
-        // Process all lookups concurrently with semaphore-controlled execution
-        let futures: Vec<_> = hostnames
-            .iter()
-            .enumerate()
-            .map(|(i, hostname)| {
-                let is_null = hostname_vector.row_is_null(i as u64);
-                let hostname = hostname.clone();
-                let record_type_opt = record_types.as_ref().and_then(|rt| rt[i].clone());
-                let sem = semaphore.clone();
-                async move {
-                    if is_null {
-                        None
-                    } else {
-                        let _permit = sem.acquire().await.unwrap();
-                        let result = if let Some(record_type_str) = record_type_opt {
-                            match parse_record_type(&record_type_str) {
-                                Ok(record_type) => {
-                                    dns_lookup_all_with_type_async(resolver, &hostname, record_type).await
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            dns_lookup_all_async(resolver, &hostname).await
-                        };
-                        result.ok()
-                    }
-                }
-            })
-            .collect();
-
-        let all_results = GLOBAL_DNS_STATE.runtime.block_on(async { futures::future::join_all(futures).await });
-
-        // Calculate total number of records for capacity
-        let total_capacity: usize = all_results.iter().map(|r| r.as_ref().map_or(0, |v| v.len())).sum();
-
-        // Get the child vector with appropriate capacity
-        let child_vector = output_vector.child(total_capacity);
-
-        // Now insert the data
-        let mut offset = 0;
-        for (i, result) in all_results.iter().enumerate() {
-            match result {
-                Some(records) => {
-                    output_vector.set_entry(i, offset, records.len());
-                    for record in records {
-                        child_vector.insert(offset, record.as_str());
-                        offset += 1;
-                    }
-                }
-                None => {
+                Err(_) => {
+                    // On error, return NULL
                     output_vector.set_null(i);
                 }
             }
@@ -679,53 +179,36 @@ impl VScalar for DnsLookupAll {
     }
 
     fn signatures() -> Vec<ScalarFunctionSignature> {
-        vec![
-            ScalarFunctionSignature::exact(
-                vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)],
-                LogicalTypeHandle::list(&LogicalTypeHandle::from(LogicalTypeId::Varchar)),
-            ),
-            ScalarFunctionSignature::exact(
-                vec![
-                    LogicalTypeHandle::from(LogicalTypeId::Varchar),
-                    LogicalTypeHandle::from(LogicalTypeId::Varchar),
-                ],
-                LogicalTypeHandle::list(&LogicalTypeHandle::from(LogicalTypeId::Varchar)),
-            ),
-        ]
+        vec![ScalarFunctionSignature::exact(
+            vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)],
+            LogicalTypeHandle::from(LogicalTypeId::Varchar),
+        )]
     }
 }
 
-/// Configuration update scalar function
+/// Encoding detection scalar function
 ///
-/// Updates the DNS resolver configuration for all subsequent DNS queries.
-/// Supported preset configurations: 'default', 'google', 'cloudflare', 'quad9'
+/// Detects the likely encoding of input text and returns the encoding name.
 ///
 /// # Arguments
-/// * `preset` - A VARCHAR containing the configuration preset name
+/// * `input_text` - A VARCHAR containing text that may be encoded
 ///
 /// # Returns
-/// * VARCHAR - Success message or error description
+/// * VARCHAR - The detected encoding name, or NULL on error
 ///
 /// # Examples
 /// ```sql
-/// -- Use Google DNS servers (8.8.8.8, 8.8.4.4)
-/// SELECT set_dns_config('google');
+/// -- Detect encoding of hex-encoded text
+/// SELECT detect_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D') as encoding;
+/// -- Returns: windows-1252
 ///
-/// -- Use Cloudflare DNS servers (1.1.1.1, 1.0.0.1)
-/// SELECT set_dns_config('cloudflare');
-///
-/// -- Use Quad9 DNS servers (9.9.9.9, 149.112.112.112)
-/// SELECT set_dns_config('quad9');
-///
-/// -- Use default system configuration
-/// SELECT set_dns_config('default');
+/// -- Detect encoding of UTF-8 text
+/// SELECT detect_encoding('Hello World') as encoding;
+/// -- Returns: utf-8
 /// ```
-///
-/// # Note
-/// Changing configuration clears the DNS cache.
-struct SetDnsConfig;
+struct DetectEncoding;
 
-impl VScalar for SetDnsConfig {
+impl VScalar for DetectEncoding {
     type State = ();
 
     unsafe fn invoke(
@@ -746,31 +229,56 @@ impl VScalar for SetDnsConfig {
                 continue;
             }
 
-            let preset = DuckString::new(&mut { values[i] }).as_str().trim().to_lowercase();
+            let mut duck_string = values[i];
+            let mut duck_str = DuckString::new(&mut duck_string);
+            let input_text = duck_str.as_str().trim().to_string();
 
-            // Determine which configuration to use
-            let config = match preset.as_str() {
-                "default" => ResolverConfig::default(),
-                "google" => ResolverConfig::google(),
-                "cloudflare" => ResolverConfig::cloudflare(),
-                "quad9" => ResolverConfig::quad9(),
-                _ => {
-                    let error_msg = format!("Unknown preset '{}'. Supported presets: default, google, cloudflare, quad9", preset);
-                    output_vector.insert(i, &error_msg);
-                    continue;
-                }
-            };
+            // Parse hex-encoded bytes if present
+            if input_text.contains("\\x") {
+                let mut bytes = Vec::new();
+                let mut chars = input_text.chars().peekable();
 
-            // Update the global resolver configuration
-            // This is a lock-free atomic operation - extremely fast!
-            match GLOBAL_DNS_STATE.update_config(config) {
-                Ok(_) => {
-                    let success_msg = format!("DNS configuration updated to '{}'", preset);
-                    output_vector.insert(i, &success_msg);
+                let mut valid_hex = true;
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' && chars.peek() == Some(&'x') {
+                        chars.next(); // consume 'x'
+
+                        // Read the next two hex digits
+                        let hex_str: String = chars.by_ref().take(2).collect();
+                        if hex_str.len() == 2 {
+                            match u8::from_str_radix(&hex_str, 16) {
+                                Ok(byte) => bytes.push(byte),
+                                Err(_) => {
+                                    valid_hex = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            valid_hex = false;
+                            break;
+                        }
+                    } else {
+                        // Regular character - convert to UTF-8 bytes
+                        let mut buf = [0; 4];
+                        let char_bytes = ch.encode_utf8(&mut buf).as_bytes();
+                        bytes.extend_from_slice(char_bytes);
+                    }
                 }
-                Err(e) => {
-                    let error_msg = format!("Failed to update DNS configuration: {}", e);
-                    output_vector.insert(i, &error_msg);
+
+                if valid_hex {
+                    let detected_encoding = detect_encoding(&bytes);
+                    output_vector.insert(i, detected_encoding.name());
+                } else {
+                    output_vector.set_null(i);
+                }
+            } else {
+                // Regular text - assume UTF-8
+                if std::str::from_utf8(input_text.as_bytes()).is_ok() {
+                    output_vector.insert(i, "utf-8");
+                } else {
+                    // Try to detect encoding of raw bytes
+                    let detected_encoding = detect_encoding(input_text.as_bytes());
+                    output_vector.insert(i, detected_encoding.name());
                 }
             }
         }
@@ -786,234 +294,9 @@ impl VScalar for SetDnsConfig {
     }
 }
 
-/// Concurrency limit configuration scalar function
-///
-/// Updates the concurrency limit for DNS lookup operations to prevent TCP connection exhaustion.
-///
-/// # Arguments
-/// * `limit` - A BIGINT specifying the maximum number of concurrent DNS requests (must be > 0)
-///
-/// # Returns
-/// * VARCHAR - Success message or error description
-///
-/// # Examples
-/// ```sql
-/// -- Set concurrency limit to 100
-/// SELECT set_dns_concurrency_limit(100);
-/// -- Returns: Concurrency limit updated to 100
-///
-/// -- Set concurrency limit to 500 for high-throughput scenarios
-/// SELECT set_dns_concurrency_limit(500);
-/// -- Returns: Concurrency limit updated to 500
-///
-/// -- Reset to default (50)
-/// SELECT set_dns_concurrency_limit(50);
-/// -- Returns: Concurrency limit updated to 50
-///
-/// -- Invalid limit returns error
-/// SELECT set_dns_concurrency_limit(0);
-/// -- Returns: Concurrency limit must be greater than 0
-/// ```
-///
-/// # Note
-/// This setting applies globally to all DNS lookup operations and takes effect immediately.
-struct SetConcurrencyLimit;
-
-impl VScalar for SetConcurrencyLimit {
-    type State = ();
-
-    unsafe fn invoke(
-        _state: &Self::State,
-        input: &mut DataChunkHandle,
-        output: &mut dyn WritableVector,
-    ) -> std::result::Result<(), Box<dyn Error>> {
-        let size = input.len();
-        let input_vector = input.flat_vector(0);
-        let mut output_vector = output.flat_vector();
-
-        // Get input values
-        let values = input_vector.as_slice_with_len::<i64>(size);
-
-        for i in 0..size {
-            if input_vector.row_is_null(i as u64) {
-                output_vector.set_null(i);
-                continue;
-            }
-
-            let limit = values[i];
-
-            if limit <= 0 {
-                let error_msg = "Concurrency limit must be greater than 0";
-                output_vector.insert(i, error_msg);
-                continue;
-            }
-
-            // Update the global concurrency limit
-            // This is a lock-free atomic operation - extremely fast!
-            match GLOBAL_DNS_STATE.set_dns_concurrency_limit(limit as usize) {
-                Ok(_) => {
-                    let success_msg = format!("Concurrency limit updated to {}", limit);
-                    output_vector.insert(i, &success_msg);
-                }
-                Err(e) => {
-                    let error_msg = format!("Failed to update concurrency limit: {}", e);
-                    output_vector.insert(i, &error_msg);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn signatures() -> Vec<ScalarFunctionSignature> {
-        vec![ScalarFunctionSignature::exact(
-            vec![LogicalTypeHandle::from(LogicalTypeId::Bigint)],
-            LogicalTypeHandle::from(LogicalTypeId::Varchar),
-        )]
-    }
-}
-
-/// Table function for querying TXT DNS records
-///
-/// Returns all TXT records for a given hostname as a table with one row per record.
-///
-/// # Arguments
-/// * `hostname` - A VARCHAR containing the hostname to query (e.g., "google.com", "_dmarc.example.com")
-///
-/// # Returns
-/// A table with a single column:
-/// * `txt_record` (VARCHAR) - Each TXT record as a separate row
-///
-/// # Examples
-/// ```sql
-/// -- Get all TXT records for google.com
-/// SELECT * FROM corey('google.com');
-/// -- Returns a table with multiple rows, one per TXT record
-///
-/// -- Filter TXT records
-/// SELECT * FROM corey('google.com') WHERE txt_record LIKE '%spf%';
-///
-/// -- Count TXT records
-/// SELECT COUNT(*) as record_count FROM corey('google.com');
-///
-/// -- Join with other tables
-/// SELECT d.domain, c.txt_record
-/// FROM domains d
-/// CROSS JOIN corey(d.domain_name) c;
-/// ```
-///
-/// # Notes
-/// - Returns an empty result set if no TXT records are found
-/// - Performs the DNS lookup during the bind phase for efficiency
-/// - All records are fetched at once and then returned in chunks
-struct CoreyBindData {
-    #[allow(dead_code)]
-    hostname: String,
-    txt_records: Vec<String>,
-    #[allow(dead_code)]
-    resolver_state: DnsResolverState,
-}
-
-struct CoreyInitData {
-    offset: std::sync::atomic::AtomicUsize,
-}
-
-struct Corey;
-
-impl VTab for Corey {
-    type InitData = CoreyInitData;
-    type BindData = CoreyBindData;
-
-    fn bind(bind: &BindInfo) -> std::result::Result<Self::BindData, Box<dyn Error>> {
-        // Add result column for TXT records
-        bind.add_result_column("txt_record", LogicalTypeHandle::from(LogicalTypeId::Varchar));
-
-        // Get hostname parameter
-        let hostname = bind.get_parameter(0).to_string();
-
-        // Create a long-lived resolver state
-        let resolver_state = DnsResolverState::new()?;
-
-        // Perform TXT lookup using the resolver state
-        let txt_records = resolver_state.runtime.block_on(async {
-            // Lock-free load of the current resolver
-            let resolver_guard = resolver_state.resolver.load();
-            match resolver_guard.lookup(hostname.trim(), RecordType::TXT).await {
-                Ok(lookup) => {
-                    let records: Vec<String> = lookup
-                        .record_iter()
-                        .map(|record| record.data().to_string())
-                        .collect();
-                    Ok(records)
-                }
-                Err(e) => Err(format!("TXT lookup failed: {}", e)),
-            }
-        })?;
-
-        Ok(CoreyBindData {
-            hostname,
-            txt_records,
-            resolver_state,
-        })
-    }
-
-    fn init(_: &InitInfo) -> std::result::Result<Self::InitData, Box<dyn Error>> {
-        Ok(CoreyInitData {
-            offset: std::sync::atomic::AtomicUsize::new(0),
-        })
-    }
-
-    fn func(
-        func: &TableFunctionInfo<Self>,
-        output: &mut DataChunkHandle,
-    ) -> std::result::Result<(), Box<dyn Error>> {
-        let bind_data = func.get_bind_data();
-        let init_data = func.get_init_data();
-
-        let offset = init_data
-            .offset
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let remaining = bind_data.txt_records.len().saturating_sub(offset);
-
-        if remaining == 0 {
-            output.set_len(0);
-            return Ok(());
-        }
-
-        // Determine how many records to return in this chunk
-        let chunk_size = remaining.min(2048); // DuckDB default vector size
-        output.set_len(chunk_size);
-
-        let result_vector = output.flat_vector(0);
-
-        // Write TXT records to output
-        for (i, txt_record) in bind_data.txt_records[offset..offset + chunk_size]
-            .iter()
-            .enumerate()
-        {
-            result_vector.insert(i, txt_record.as_str());
-        }
-
-        // Update offset for next call
-        init_data
-            .offset
-            .store(offset + chunk_size, std::sync::atomic::Ordering::Relaxed);
-
-        Ok(())
-    }
-
-    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
-        Some(vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)])
-    }
-}
-
-#[duckdb_entrypoint_c_api()]
-pub unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>> {
-    con.register_scalar_function::<ReverseDnsLookup>("reverse_dns_lookup")?;
-    con.register_scalar_function::<DnsLookup>("dns_lookup")?;
-    con.register_scalar_function::<DnsLookupAll>("dns_lookup_all")?;
-    con.register_scalar_function::<SetDnsConfig>("set_dns_config")?;
-    con.register_scalar_function::<SetConcurrencyLimit>("set_dns_concurrency_limit")?;
-    con.register_table_function::<Corey>("corey")?;
+#[duckdb_entrypoint_c_api]
+unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>> {
+    con.register_scalar_function::<ConvertToUtf8>("convert_to_utf8")?;
+    con.register_scalar_function::<DetectEncoding>("detect_encoding")?;
     Ok(())
 }

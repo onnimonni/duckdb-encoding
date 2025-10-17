@@ -6,3 +6,5 @@ duckdb_unittest_tempdir
 /test/bin
 venv
 .claude
+
+.devenv*
