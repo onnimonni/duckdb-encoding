@@ -70,7 +70,7 @@ fn detect_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
 ///
 /// This function handles hex-encoded strings (starting with \x) and attempts
 /// to detect and convert the encoding to UTF-8.
-fn convert_to_utf8_string(input: &str) -> std::result::Result<String, Box<dyn Error>> {
+fn force_utf8_encoding_string(input: &str) -> std::result::Result<String, Box<dyn Error>> {
     let input = input.trim();
 
     // Check if this looks like a hex-encoded string
@@ -118,7 +118,7 @@ fn convert_to_utf8_string(input: &str) -> std::result::Result<String, Box<dyn Er
 
 /// Encoding conversion scalar function
 ///
-/// Converts text with potentially mixed or unknown encoding to UTF-8.
+/// Forces text with potentially mixed or unknown encoding to UTF-8.
 /// Handles hex-encoded byte sequences (like '\x5B\x7B...') and attempts
 /// automatic encoding detection.
 ///
@@ -130,17 +130,17 @@ fn convert_to_utf8_string(input: &str) -> std::result::Result<String, Box<dyn Er
 ///
 /// # Examples
 /// ```sql
-/// -- Convert hex-encoded text to UTF-8
-/// SELECT convert_to_utf8('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D') as utf8_text;
+/// -- Force hex-encoded text to UTF-8
+/// SELECT force_utf8_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D') as utf8_text;
 /// -- Returns: [{"Langue":["Français","English"]}]
 ///
 /// -- Handle regular text (pass-through)
-/// SELECT convert_to_utf8('Hello World') as utf8_text;
+/// SELECT force_utf8_encoding('Hello World') as utf8_text;
 /// -- Returns: Hello World
 /// ```
-struct ConvertToUtf8;
+struct ForceUtf8Encoding;
 
-impl VScalar for ConvertToUtf8 {
+impl VScalar for ForceUtf8Encoding {
     type State = ();
 
     unsafe fn invoke(
@@ -164,7 +164,7 @@ impl VScalar for ConvertToUtf8 {
             let mut duck_string = values[i];
             let input_text = DuckString::new(&mut duck_string).as_str();
 
-            match convert_to_utf8_string(&input_text) {
+            match force_utf8_encoding_string(&input_text) {
                 Ok(utf8_result) => {
                     output_vector.insert(i, &utf8_result);
                 }
@@ -274,7 +274,7 @@ impl VScalar for DetectEncoding {
             } else {
                 // Regular text - assume UTF-8
                 if std::str::from_utf8(input_text.as_bytes()).is_ok() {
-                    output_vector.insert(i, "utf-8");
+                    output_vector.insert(i, UTF_8.name());
                 } else {
                     // Try to detect encoding of raw bytes
                     let detected_encoding = detect_encoding(input_text.as_bytes());
@@ -296,7 +296,7 @@ impl VScalar for DetectEncoding {
 
 #[duckdb_entrypoint_c_api]
 unsafe fn extension_entrypoint(con: Connection) -> Result<(), Box<dyn Error>> {
-    con.register_scalar_function::<ConvertToUtf8>("convert_to_utf8")?;
+    con.register_scalar_function::<ForceUtf8Encoding>("force_utf8_encoding")?;
     con.register_scalar_function::<DetectEncoding>("detect_encoding")?;
     Ok(())
 }

@@ -4,21 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a DuckDB extension called "dns" that provides DNS lookup functionality. It's built using Rust and the DuckDB C Extension API, using the experimental DuckDB Rust extension template that requires no DuckDB build or C/C++ code.
+This is a DuckDB extension called "encoding" that provides text encoding detection and UTF-8 conversion functionality. It's built using Rust and the DuckDB C Extension API, using the experimental DuckDB Rust extension template that requires no DuckDB build or C/C++ code.
 
 ### Extension Functions
 
-The extension provides three scalar functions:
+The extension provides two scalar functions:
 
-1. **`reverse_dns_lookup(ip_address)`**: Takes a mandatory `ip_address` IPv4 address string and returns the resolved hostname as a VARCHAR, or NULL on error
+1. **`force_utf8_encoding(input_text)`**: Takes a mandatory `input_text` VARCHAR containing text that may be encoded (including hex escape sequences like '\x5B\x7B...'). Returns the text converted to UTF-8 as a VARCHAR, or NULL on error. Automatically detects encoding from common encodings like Windows-1252, Windows-1251, etc.
 
-2. **`dns_lookup(hostname, [record_type])`**: Takes a mandatory `hostname` string, and an optional `record_type` string. Supported record types: A, AAAA, CNAME, MX, NS, PTR, SOA, SRV, TXT, CAA (see https://docs.rs/hickory-proto/0.25.2/hickory_proto/rr/record_type/enum.RecordType.html#variants for full list). Returns the first resolved IPv4 address as a VARCHAR if `record_type` is not specified, or the first record of the specified `record_type` as a VARCHAR, or NULL on error.
-
-3. **`dns_lookup_all(hostname, [record_type])`**: Takes a mandatory `hostname` string, and an optional `record_type` string (same types as above). Returns all resolved IPv4 addresses as a VARCHAR[] if `record_type` is not specified, or a VARCHAR array of all resolved records of the specified `record_type`, or NULL on error.
-
-The extension provides one table function:
-
-4. **`corey(hostname)`**: Takes a mandatory `hostname` string and queries for TXT records. Returns all TXT records found as a table with a single column `txt_record` of type VARCHAR, or an empty result set if no records are found.
+2. **`detect_encoding(input_text)`**: Takes a mandatory `input_text` VARCHAR containing text that may be encoded. Returns the detected encoding name as a VARCHAR (e.g., 'utf-8', 'windows-1252'), or NULL on error.
 
 All functions return NULL on errors rather than throwing exceptions.
 
@@ -36,14 +30,14 @@ This sets up a Python venv with DuckDB and the test runner, and determines the c
 - **Debug build**: `make debug`
 - **Release build**: `make release`
 
-Debug builds output to `target/debug/` and are then transformed into loadable extensions in `build/debug/extension/dns/`.
+Debug builds output to `target/debug/` and are then transformed into loadable extensions in `build/debug/extension/encoding/`.
 Release builds use LTO and strip symbols (see Cargo.toml profile).
 
 ### Testing
 - **Debug tests**: `make test_debug` or `make test`
 - **Release tests**: `make test_release`
 
-Tests are written in SQLLogicTest format in `test/sql/dns.test`.
+Tests are written in SQLLogicTest format in `test/sql/encoding.test`.
 
 ### Testing with Different DuckDB Versions
 ```bash
@@ -60,7 +54,7 @@ make test_debug
 ## Architecture
 
 ### Extension Entry Point
-The extension uses the `#[duckdb_entrypoint_c_api()]` macro (from duckdb-loadable-macros) to define the entry point in `src/lib.rs`. The extension registers two scalar functions on load.
+The extension uses the `#[duckdb_entrypoint_c_api]` macro (from duckdb-loadable-macros) to define the entry point in `src/lib.rs`. The extension registers two scalar functions on load.
 
 ### Scalar Functions
 Scalar functions are implemented using the `ScalarFunction` and `ScalarFunctionSet` types from the duckdb-rs crate:
@@ -68,43 +62,41 @@ Scalar functions are implemented using the `ScalarFunction` and `ScalarFunctionS
 1. **Function Definition**: Each function is defined using `ScalarFunction::new()` with:
    - Input parameter type (VARCHAR for both functions)
    - Return type (VARCHAR for both functions)
-   - C function pointer to the implementation
+   - VScalar implementation for the function logic
 
-2. **Vectorized Execution**: The C function implementations process entire input vectors at once:
-   - `reverse_dns_lookup_scalar()`: Processes IP address strings in batches
-   - `dns_lookup_scalar()`: Processes hostname strings in batches
+2. **Vectorized Execution**: The VScalar implementations process entire input vectors at once:
+   - `ForceUtf8Encoding`: Processes text strings in batches, detecting encoding and converting to UTF-8
+   - `DetectEncoding`: Processes text strings in batches, returning detected encoding names
    - Both functions handle NULL inputs and set NULL outputs on errors
 
 3. **String Handling**: Custom helper functions convert between DuckDB's `duckdb_string_t` and Rust `String` types
 
-### DNS Resolution Implementation
+### Encoding Detection and Conversion Implementation
 
-The extension uses the `hickory-resolver` crate (formerly `trust-dns-resolver`) for DNS queries:
+The extension uses the `encoding_rs` crate for encoding detection and conversion:
 
-- **Forward DNS**: `dns_lookup_async()` resolves hostnames to the first IPv4 address using `Resolver::lookup_ip()`
-- **Reverse DNS**: `reverse_dns_lookup_async()` resolves IPv4 addresses to hostnames using `Resolver::reverse_lookup()`
+- **Encoding Detection**: `detect_encoding()` tries common encodings in order of likelihood: Windows-1252, Windows-1251, Windows-1250, Shift_JIS, GB18030, EUC-KR, ISO-8859-15, ISO-8859-2
+- **UTF-8 Conversion**: `force_utf8_encoding()` first detects encoding then converts to UTF-8 using the detected encoding
+- **Hex Escape Parsing**: Both functions can parse hex escape sequences (like '\x5B\x7B...') into byte arrays before encoding detection
 
 Key implementation details:
-- IPv4 validation is performed in `validate_ipv4()` using standard library's `Ipv4Addr::from_str()`
-- Only IPv4 addresses are returned (IPv6 is filtered out)
-- `dns_lookup()` returns only the first IPv4 address found (not all addresses)
-- DNS queries use `Resolver::builder_with_config()` with default configuration and `TokioConnectionProvider`
-- The resolver is asynchronous (tokio-based) with a runtime created for each batch
+- Hex escape sequence validation and parsing in `force_utf8_encoding_string()`
+- Automatic encoding detection using heuristics (tries each encoding and checks for decode errors)
+- UTF-8 passthrough for already valid UTF-8 text
+- The vectorized functions process entire input batches for performance
 - Errors return NULL rather than propagating exceptions
-- The vectorized C functions process entire input batches for performance using concurrent async operations
+- Mixed hex and regular character support
 
 ### Dependencies
 - `duckdb` (v1.4.1) with "vtab-loadable" and "vscalar" features
-- `duckdb-loadable-macros` (v0.1.10) for entry point macros
+- `duckdb-loadable-macros` (v0.1.11) for entry point macros
 - `libduckdb-sys` (v1.4.1) with "loadable-extension" feature
-- `tokio` (v1.42) with "rt", "net", "macros", and "rt-multi-thread" features (for async DNS resolution)
-- `hickory-resolver` (v0.25) for DNS lookups (successor to `trust-dns-resolver`)
-- `futures` (v0.3) for async utilities
+- `encoding_rs` (v0.8) for encoding detection and conversion
 
 ### Configuration
 - **DuckDB target version**: v1.4.1 (defined in Makefile)
 - **Uses unstable C API**: Yes (`USE_UNSTABLE_C_API=1` in Makefile)
-- **Extension name**: "dns" (Makefile and Cargo.toml)
+- **Extension name**: "encoding" (Makefile and Cargo.toml)
 - **Rust edition**: 2021
 - **Library type**: cdylib (native dynamic library)
 
@@ -116,9 +108,9 @@ duckdb -unsigned
 
 Then in DuckDB:
 ```sql
-LOAD './build/debug/extension/dns/dns.duckdb_extension';
-SELECT dns_lookup('google.com');
-SELECT reverse_dns_lookup('8.8.8.8');
+LOAD './build/debug/extension/encoding/encoding.duckdb_extension';
+SELECT force_utf8_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D');
+SELECT detect_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D');
 ```
 
 ## CI/CD
@@ -130,4 +122,14 @@ The workflow is defined in `.github/workflows/MainDistributionPipeline.yml`.
 ## Known Issues
 
 - Extensions may fail to load on Windows with Python 3.11 (use Python 3.12)
-- Only IPv4 addresses are supported; IPv6 addresses are filtered out in DNS lookups
+- Encoding detection uses heuristics and may not be 100% accurate for ambiguous cases
+- Invalid hex escape sequences return NULL rather than throwing exceptions
+
+# important-instruction-reminders
+Do what has been asked; nothing more, nothing less.
+NEVER create files unless they're absolutely necessary for achieving your goal.
+ALWAYS prefer editing an existing file to creating a new one.
+NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.
+
+
+      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.

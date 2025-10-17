@@ -4,9 +4,9 @@
 
 # Before we load the extension, this will fail
 statement error
-SELECT convert_to_utf8('\x5B\x7B\x22test\x22\x3A\x22value\x22\x7D\x5D');
+SELECT force_utf8_encoding('\x5B\x7B\x22test\x22\x3A\x22value\x22\x7D\x5D');
 ----
-Catalog Error: Scalar Function with name convert_to_utf8 does not exist!
+Catalog Error: Scalar Function with name force_utf8_encoding does not exist!
 
 statement error
 SELECT detect_encoding('test string');
@@ -18,43 +18,43 @@ require encoding
 
 # Test the main example from the spec - hex-encoded JSON with French text
 query I
-SELECT convert_to_utf8('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D');
+SELECT force_utf8_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D');
 ----
 [{"Langue":["Français","English"]}]
 
 # Test that the converted string can be used with json() function
 query I
-SELECT json(convert_to_utf8('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D'));
+SELECT json(force_utf8_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D'));
 ----
 [{"Langue":["Français","English"]}]
 
 # Test simple hex-encoded text
 query I
-SELECT convert_to_utf8('\x48\x65\x6C\x6C\x6F');
+SELECT force_utf8_encoding('\x48\x65\x6C\x6C\x6F');
 ----
 Hello
 
 # Test regular UTF-8 text (should pass through unchanged)
 query I
-SELECT convert_to_utf8('Hello World');
+SELECT force_utf8_encoding('Hello World');
 ----
 Hello World
 
 # Test text with accented characters already in UTF-8
 query I
-SELECT convert_to_utf8('Café');
+SELECT force_utf8_encoding('Café');
 ----
 Café
 
 # Test empty string
 query I
-SELECT convert_to_utf8('');
+SELECT force_utf8_encoding('');
 ----
 (empty)
 
 # Test NULL input
 query I
-SELECT convert_to_utf8(NULL) IS NULL;
+SELECT force_utf8_encoding(NULL) IS NULL;
 ----
 true
 
@@ -62,11 +62,11 @@ true
 query I
 SELECT detect_encoding('Hello World');
 ----
-utf-8
+UTF-8
 
 # Test encoding detection with hex-encoded bytes
 query I
-SELECT detect_encoding('\x48\x65\x6C\x6C\x6F') IN ('windows-1252', 'iso-8859-1', 'utf-8');
+SELECT detect_encoding('\x48\x65\x6C\x6C\x6F') IN ('windows-1252', 'iso-8859-1', 'UTF-8');
 ----
 true
 
@@ -82,9 +82,9 @@ SELECT detect_encoding(NULL) IS NULL;
 ----
 true
 
-# Test that convert_to_utf8 handles invalid hex sequences (should return NULL)
+# Test that force_utf8_encoding handles invalid hex sequences (should return NULL)
 query I
-SELECT convert_to_utf8('\x5B\x7B\x22invalid\xZZ') IS NULL;
+SELECT force_utf8_encoding('\x5B\x7B\x22invalid\xZZ') IS NULL;
 ----
 true
 
@@ -97,21 +97,21 @@ true
 # Test multiple conversions in a single query
 query I
 SELECT COUNT(*) FROM (
-  SELECT convert_to_utf8('\x48\x65\x6C\x6C\x6F') as text1
+  SELECT force_utf8_encoding('\x48\x65\x6C\x6C\x6F') as text1
   UNION ALL
-  SELECT convert_to_utf8('World') as text1
+  SELECT force_utf8_encoding('World') as text1
 ) WHERE text1 IS NOT NULL;
 ----
 2
 
-# Test convert_to_utf8 in WHERE clause
+# Test force_utf8_encoding in WHERE clause
 query I
-SELECT COUNT(*) FROM (SELECT 1) WHERE convert_to_utf8('\x48\x65\x6C\x6C\x6F') = 'Hello';
+SELECT COUNT(*) FROM (SELECT 1) WHERE force_utf8_encoding('\x48\x65\x6C\x6C\x6F') = 'Hello';
 ----
 1
 
 # Test mixed hex and regular characters
 query I
-SELECT convert_to_utf8('Hello \x57\x6F\x72\x6C\x64');
+SELECT force_utf8_encoding('Hello \x57\x6F\x72\x6C\x64');
 ----
 Hello World

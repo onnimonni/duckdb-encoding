@@ -61,9 +61,9 @@ LOAD './build/release/encoding.duckdb_extension';
 
 ## Functions
 
-### `convert_to_utf8(input_text)`
+### `force_utf8_encoding(input_text)`
 
-Converts text with potentially mixed or unknown encoding to UTF-8. Handles hex-encoded byte sequences and attempts automatic encoding detection.
+Forces text with potentially mixed or unknown encoding to UTF-8. Handles hex-encoded byte sequences and attempts automatic encoding detection.
 
 **Parameters:**
 - `input_text` (VARCHAR): Text that may contain encoded bytes (like '\x5B\x7B...')
@@ -73,23 +73,23 @@ Converts text with potentially mixed or unknown encoding to UTF-8. Handles hex-e
 **Examples:**
 ```sql
 -- Convert hex-encoded JSON with French characters
-SELECT convert_to_utf8('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D') as utf8_text;
+SELECT force_utf8_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D') as utf8_text;
 -- Returns: [{"Langue":["Français","English"]}]
 
 -- Use with json() function to parse converted text
-SELECT json(convert_to_utf8('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D')) as parsed_json;
+SELECT json(force_utf8_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D')) as parsed_json;
 -- Returns: [{"Langue":["Français","English"]}]
 
 -- Convert simple hex-encoded text
-SELECT convert_to_utf8('\x48\x65\x6C\x6C\x6F') as text;
+SELECT force_utf8_encoding('\x48\x65\x6C\x6C\x6F') as text;
 -- Returns: Hello
 
 -- Handle regular UTF-8 text (pass-through)
-SELECT convert_to_utf8('Hello World') as text;
+SELECT force_utf8_encoding('Hello World') as text;
 -- Returns: Hello World
 
 -- Mixed hex and regular characters
-SELECT convert_to_utf8('Hello \x57\x6F\x72\x6C\x64') as text;
+SELECT force_utf8_encoding('Hello \x57\x6F\x72\x6C\x64') as text;
 -- Returns: Hello World
 ```
 
@@ -123,18 +123,18 @@ SELECT detect_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22En
 
 ```sql
 -- Convert encoded data to UTF-8 for JSON parsing
-SELECT json(convert_to_utf8('\x5B\x7B\x22test\x22\x3A\x22value\x22\x7D\x5D')) as data;
+SELECT json(force_utf8_encoding('\x5B\x7B\x22test\x22\x3A\x22value\x22\x7D\x5D')) as data;
 
 -- Convert and process in WHERE clause
 SELECT * FROM documents
-WHERE json_extract(convert_to_utf8(raw_data), '$.language') = 'français';
+WHERE json_extract(force_utf8_encoding(raw_data), '$.language') = 'français';
 
 -- Batch convert multiple encoded strings
 SELECT
     id,
-    convert_to_utf8(encoded_text) as clean_text
+    force_utf8_encoding(encoded_text) as clean_text
 FROM raw_data_table
-WHERE convert_to_utf8(encoded_text) IS NOT NULL;
+WHERE force_utf8_encoding(encoded_text) IS NOT NULL;
 ```
 
 ### Encoding Detection and Analysis
@@ -159,7 +159,7 @@ SELECT
     id,
     CASE
         WHEN detect_encoding(raw_text) = 'utf-8' THEN raw_text
-        ELSE convert_to_utf8(raw_text)
+        ELSE force_utf8_encoding(raw_text)
     END as normalized_text
 FROM documents;
 ```
@@ -170,23 +170,23 @@ FROM documents;
 -- Process data from legacy systems with unknown encoding
 SELECT
     source_system,
-    convert_to_utf8(legacy_data) as clean_data,
+    force_utf8_encoding(legacy_data) as clean_data,
     detect_encoding(legacy_data) as original_encoding
 FROM legacy_imports
-WHERE convert_to_utf8(legacy_data) IS NOT NULL;
+WHERE force_utf8_encoding(legacy_data) IS NOT NULL;
 
 -- Convert hex-encoded log data
 SELECT
     timestamp,
-    convert_to_utf8(hex_message) as readable_message
+    force_utf8_encoding(hex_message) as readable_message
 FROM log_entries
 WHERE hex_message LIKE '\x%';
 
 -- Handle mixed encoding scenarios
 SELECT
     document_id,
-    convert_to_utf8(title) as clean_title,
-    convert_to_utf8(content) as clean_content
+    force_utf8_encoding(title) as clean_title,
+    force_utf8_encoding(content) as clean_content
 FROM mixed_encoding_documents;
 ```
 
@@ -203,7 +203,7 @@ SELECT json(decode('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22Englis
 
 **After (with encoding extension):**
 ```sql
-SELECT json(convert_to_utf8('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D'));
+SELECT json(force_utf8_encoding('\x5B\x7B\x22Langue\x22\x3A\x5B\x22Fran\xE7ais\x22,\x22English\x22\x5D\x7D\x5D')) as json;
 -- Returns: [{"Langue":["Français","English"]}]
 ```
 
@@ -240,7 +240,7 @@ make test_debug
 
 The extension implements two scalar functions using the `VScalar` trait:
 
-1. **ConvertToUtf8**: Encoding detection and UTF-8 conversion
+1. **ForceUtf8Encoding**: Encoding detection and UTF-8 conversion
    - Handles hex escape sequences (like `\x5B\x7B...`)
    - Automatically detects encoding from byte sequences
    - Supports multiple common encodings
@@ -249,7 +249,7 @@ The extension implements two scalar functions using the `VScalar` trait:
 2. **DetectEncoding**: Encoding detection only
    - Returns the name of the detected encoding
    - Uses heuristic approach with common encoding patterns
-   - Supports the same encodings as ConvertToUtf8
+   - Supports the same encodings as ForceUtf8Encoding
 
 Both functions:
 - Implement vectorized processing for efficiency
