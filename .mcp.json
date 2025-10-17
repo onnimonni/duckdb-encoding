@@ -4,13 +4,13 @@
       "type": "sse",
       "url": "https://gitmcp.io/duckdb/duckdb-rs"
     },
+    "encoding-rs": {
+      "type": "sse",
+      "url": "https://gitmcp.io/hsivonen/encoding_rs"
+    },
     "extension-template-rs-repository": {
       "type": "sse",
       "url": "https://gitmcp.io/duckdb/extension-template-rs"
-    },
-    "hickory-dns-repository": {
-      "type": "sse",
-      "url": "https://gitmcp.io/hickory-dns/hickory-dns"
     },
     "docs-rs": {
       "type": "stdio",
