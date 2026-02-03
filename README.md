@@ -1,3 +1,7 @@
+**ARCHIVED: THIS was my first duckdb-extension to learn how to extend duckdb!**
+**I realized later that this kind of encoding is better to do directly in the web crawler instead than DuckDB**
+**See more in: https://github.com/midwork-finds-jobs/duckdb-crawler**
+
 # Encoding Extension for DuckDB
 
 A DuckDB extension for text encoding detection and conversion, written in pure Rust using the DuckDB C Extension API. This extension automatically detects character encodings and converts text to UTF-8, enabling DuckDB to work with non-UTF-8 encoded data.
